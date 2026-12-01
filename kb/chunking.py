@@ -17,7 +17,7 @@ import re
 from .crawl import load_pages
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*)$")
-_FENCE = re.compile(r"^```")
+_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 
 
 def fixed_chunks(page: dict, size: int = 1200, overlap: int = 200) -> list[dict]:
@@ -42,11 +42,82 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         "Combos > Arrangements > Lens". The H1 is the page title, do not repeat it.
       * Skip sections whose body (without the breadcrumb) is empty.
       * If a section is longer than `max_chars`, split it on blank lines into pieces of at
-        most ~max_chars, each piece keeping the same breadcrumb.
+        most ~max_chars, each piece keeping the same breadcrumb. An oversized fenced code
+        block is emitted whole in its own chunk.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
+
+    chunks = []
+    path: list[tuple[int, str]] = []
+    blocks: list[tuple[str, bool]] = []
+    lines: list[str] = []
+    fence = ""
+
+    def finish_block(is_code: bool = False) -> None:
+        text = "\n".join(lines)
+        if text.strip():
+            blocks.append((text if is_code else text.strip(), is_code))
+        lines.clear()
+
+    def flush() -> None:
+        finish_block(bool(fence))
+        breadcrumb = " > ".join([page["title"], *(title for _, title in path)])
+        for body in _pack_blocks(blocks, max_chars):
+            chunks.append(_chunk(page, len(chunks), breadcrumb, f"{breadcrumb}\n\n{body}"))
+        blocks.clear()
+
+    for line in page["markdown"].splitlines():
+        marker = _FENCE.match(line)
+        if fence:
+            lines.append(line)
+            if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+                finish_block(is_code=True)
+                fence = ""
+            continue
+        if marker:
+            finish_block()
+            fence = marker[1]
+        else:
+            heading = _HEADING.match(line)
+            if heading:
+                flush()
+                level = len(heading[1])
+                while path and path[-1][0] >= level:
+                    path.pop()
+                if level > 1:
+                    title = re.sub(r"\s+#+\s*$", "", heading[2]).strip()
+                    path.append((level, title))
+                continue
+        lines.append(line)
+    flush()
+    return chunks
+
+
+def _pack_blocks(blocks: list[tuple[str, bool]], max_chars: int):
+    pending = ""
+    for block, is_code in blocks:
+        if len(block) <= max_chars and pending and len(pending) + 2 + len(block) <= max_chars:
+            pending += "\n\n" + block
+            continue
+        if pending:
+            yield pending
+        if is_code and len(block) > max_chars:
+            yield block
+            pending = ""
+            continue
+        while len(block) > max_chars:
+            end = block.rfind("\n\n", 0, max_chars + 2)
+            if end < 1:
+                end = block.rfind("\n", 0, max_chars + 1)
+            if end < 1:
+                end = max_chars
+            yield block[:end].rstrip()
+            block = block[end:].lstrip()
+        pending = block
+    if pending:
+        yield pending
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

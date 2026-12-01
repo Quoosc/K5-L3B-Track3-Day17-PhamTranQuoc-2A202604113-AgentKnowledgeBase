@@ -8,6 +8,7 @@ data/wiki/*.md
 # python / OS
 __pycache__/
 .pytest_cache/
+.pytest-tmp/
 .venv/
 venv/
 .DS_Store

@@ -17,11 +17,14 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Callable, Iterator
 
 from . import config
@@ -117,7 +120,7 @@ def _load_cache() -> dict[str, dict]:
     if _cache is None:
         _cache = {}
         if _CACHE_FILE.exists():
-            for line in _CACHE_FILE.read_text().splitlines():
+            for line in _CACHE_FILE.read_text(encoding="utf-8").splitlines():
                 try:
                     row = json.loads(line)
                     _cache[row["key"]] = row
@@ -197,18 +200,60 @@ def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[
     return text, approx_tokens(system + prompt), approx_tokens(text)
 
 
-def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
-    import tempfile
+def codex_executable() -> str | None:
+    """Find the CLI binary even when PowerShell exposes only a function for it."""
+    return shutil.which(os.getenv("CODEX_CLI_PATH", "codex"))
 
+
+class CodexCLIError(RuntimeError):
+    """A CLI failure with a diagnostic that is safe to log."""
+
+
+def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+    binary = codex_executable()
+    if binary is None:
+        raise CodexCLIError("Codex executable not found. Set CODEX_CLI_PATH to its path.")
     full = f"Follow these instructions exactly and do not use any tools.\n<system>\n{system}\n</system>\n\n{prompt}"
-    with tempfile.NamedTemporaryFile("r", suffix=".txt") as last:
-        out = subprocess.run(
-            ["codex", "exec", "--skip-git-repo-check", "-s", "read-only", "-m", model,
-             "-c", "model_reasoning_effort=low", "-o", last.name, "-"],
-            input=full, capture_output=True, text=True, timeout=600, cwd=tempfile.gettempdir())
-        if out.returncode != 0:
-            raise RuntimeError(f"codex exec failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
-        text = open(last.name).read().strip()
+    args = [binary, "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--json",
+            "-s", "read-only", "-c", 'web_search="disabled"', "-c", 'approval_policy="never"',
+            "-c", 'model_reasoning_effort="low"', "--disable", "shell_tool", "--disable", "unified_exec",
+            "--disable", "apps", "--disable", "plugins", "--disable", "multi_agent"]
+    if model:
+        args.extend(("-m", model))
+    with tempfile.TemporaryDirectory(prefix="lab17-codex-") as directory:
+        target = Path(directory) / "answer.txt"
+        out = subprocess.run([*args, "-o", str(target), "-"], input=full.encode("utf-8"), capture_output=True,
+                             timeout=180, cwd=directory)
+        events = []
+        for line in out.stdout.decode("utf-8", errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(event, dict):
+                events.append(event)
+        if out.returncode or not any(event.get("type") == "turn.completed" for event in events):
+            diagnostics = (out.stderr + out.stdout).decode("utf-8", errors="replace").casefold()
+            categories = {
+                "authentication unavailable": ("not logged in", "unauthorized", "401 unauthorized", "missing bearer"),
+                "model unavailable for this account": ("not supported when using codex", "model_not_found",
+                                                        "model is not available", "does not have access to model"),
+                "rate limit or usage limit": ("usage limit", "rate limit", "429 too many requests"),
+                "network connection failed": ("failed to connect", "connection refused", "stream disconnected",
+                                              "error sending request", "dns error"),
+                "CLI argument rejected": ("unexpected argument", "unknown feature", "invalid value"),
+                "permission denied": ("access is denied", "permission denied"),
+            }
+            reason = next((key for key, phrases in categories.items() if any(p in diagnostics for p in phrases)),
+                          "no completed turn")
+            raise CodexCLIError(f"Codex CLI: {reason} (exit {out.returncode}).")
+        for event in events:
+            if event.get("type", "").startswith("item."):
+                if event.get("item", {}).get("type") not in {"agent_message", "reasoning"}:
+                    raise CodexCLIError("Codex CLI attempted a tool or another unexpected action.")
+        text = target.read_text(encoding="utf-8").strip() if target.is_file() else ""
+        if not text:
+            raise CodexCLIError("Codex CLI returned an empty answer.")
     return text, approx_tokens(full), approx_tokens(text)
 
 
@@ -232,7 +277,8 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
     key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
-    cache = _load_cache()
+    with _lock:
+        cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
     if use_cache and provider != "stub" and key in cache:
@@ -253,10 +299,10 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
             text, tin, tout = fn(model, system, prompt, max_tokens)
             break
         except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+            if (attempt == 3 or provider == "stub" or isinstance(exc, CodexCLIError)):
                 raise
             wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            print(f"  [llm] {type(exc).__name__} -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec
@@ -269,7 +315,7 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
         with _lock:
             cache[key] = row
-            with _CACHE_FILE.open("a") as f:
+            with _CACHE_FILE.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return text
 

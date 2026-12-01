@@ -79,7 +79,10 @@ def main() -> None:
                         "đặt AWS_BEARER_TOKEN_BEDROCK hoặc cấu hình AWS CLI")
         if prov in ("claude-cli", "codex-cli"):
             exe = prov.split("-")[0]
-            tot &= kiem(f"lệnh `{exe}` có trên PATH", shutil.which(exe) is not None, f"cài {exe} CLI")
+            from kb.llm import codex_executable
+            found = codex_executable() if prov == "codex-cli" else shutil.which(exe)
+            tot &= kiem(f"tìm thấy chương trình `{exe}`", found is not None,
+                        "thêm vào PATH hoặc đặt CODEX_CLI_PATH cho Codex CLI")
         if prov == "stub":
             print("  [!] stub chỉ dùng cho pytest; benchmark thật cần provider có model.")
 
