@@ -1,6 +1,6 @@
 # Báo cáo Lab Day 17 — Agent Knowledge Base
 
-**Phạm Trần Quốc** · **MSSV 2A202604113** · **Provider:** `codex-cli` · **Strong và fast:** `gpt-6.2-sol`.
+**Phạm Trấn Quốc** · **MSSV 2A202604113** · **Provider:** `codex-cli` · **Strong và fast:** `gpt-6.2-sol`.
 
 ## 0. Đọc repo
 
